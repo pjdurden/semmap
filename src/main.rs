@@ -7,7 +7,10 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 
 #[derive(Parser)]
-#[command(name = "mapgen", about = "Generate navigation maps for a code repository")]
+#[command(
+    name = "mapgen",
+    about = "Generate navigation maps for a code repository"
+)]
 struct Args {
     /// Repository root to map
     #[arg(long, default_value = ".")]
@@ -38,7 +41,10 @@ struct Args {
 /// can be skipped instead of regenerated.
 fn load_existing(out: &PathBuf) -> BTreeMap<String, semmap::map::DirMap> {
     let mut found = BTreeMap::new();
-    let walker = ignore::WalkBuilder::new(out).hidden(false).build();
+    // No ignore rules: generated maps are often git-ignored in the repository.
+    let walker = ignore::WalkBuilder::new(out)
+        .standard_filters(false)
+        .build();
     for entry in walker.flatten() {
         if entry.file_name() != "_map.md" {
             continue;
@@ -75,7 +81,28 @@ fn main() -> Result<()> {
         maps.len()
     );
     if stats.dropped > 0 {
-        eprintln!("warning: {} directories have no map this run", stats.dropped);
+        eprintln!(
+            "warning: {} directories have no map this run",
+            stats.dropped
+        );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Repositories commonly ignore generated files. Losing the previous maps to
+    /// that would silently pay for a full regeneration on every run.
+    #[test]
+    fn existing_maps_are_found_even_when_git_ignores_them() {
+        let repo = tempfile::tempdir().unwrap();
+        std::fs::create_dir(repo.path().join(".git")).unwrap();
+        std::fs::write(repo.path().join(".gitignore"), "_map.md\n").unwrap();
+        let out = repo.path().join("maps");
+        std::fs::create_dir_all(out.join("src")).unwrap();
+        std::fs::write(out.join("src/_map.md"), "# src\nWhat: x\n").unwrap();
+        assert!(load_existing(&out).contains_key("src"));
+    }
 }

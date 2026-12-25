@@ -1,5 +1,5 @@
 use crate::generate::{assemble, request_for};
-use crate::hash::{freshness, hash_dir, Freshness};
+use crate::hash::{freshness, hash_content, hash_dir, Freshness};
 use crate::llm::Llm;
 use crate::map::{render, DirMap};
 use crate::parse::extract;
@@ -7,7 +7,7 @@ use crate::walk::walk;
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Component, Path};
 
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct RunStats {
@@ -19,11 +19,36 @@ pub struct RunStats {
 fn read_dir_contents(dir: &Path, files: &[String]) -> BTreeMap<String, String> {
     let mut out = BTreeMap::new();
     for name in files {
-        if let Ok(text) = fs::read_to_string(dir.join(name)) {
-            out.insert(name.clone(), text);
+        // Lossy, so that one Latin-1 comment does not drop the file from both
+        // the symbol table and the staleness check.
+        if let Ok(bytes) = fs::read(dir.join(name)) {
+            out.insert(name.clone(), String::from_utf8_lossy(&bytes).into_owned());
         }
     }
     out
+}
+
+/// Batch API ids must match `^[a-zA-Z0-9_-]{1,64}$`. Directory paths often do
+/// not (`.github`, `[slug]`, non-ASCII, deep nesting), so those are cleaned up,
+/// shortened, and kept unique with a hash of the full path.
+fn custom_id_for(rel_path: &str) -> String {
+    if rel_path.is_empty() {
+        return "root".to_string();
+    }
+    let legal = |c: char| c.is_ascii_alphanumeric() || c == '-';
+    if rel_path != "root" && rel_path.len() <= 64 && rel_path.chars().all(legal) {
+        return rel_path.to_string();
+    }
+    let clean: String = rel_path
+        .chars()
+        .map(|c| if legal(c) { c } else { '_' })
+        .take(47)
+        .collect();
+    format!("{clean}_{}", hash_content(rel_path))
+}
+
+fn parent_of(rel_path: &str) -> &str {
+    rel_path.rsplit_once('/').map_or("", |(parent, _)| parent)
 }
 
 pub fn run(
@@ -40,6 +65,23 @@ pub fn run(
     let mut regenerated: BTreeSet<String> = BTreeSet::new();
     let mut stats = RunStats::default();
 
+    // Directories that were mapped before and have since gone. Their parents
+    // still describe them, so the nearest surviving ancestor is stale.
+    let live: BTreeSet<&str> = dirs.iter().map(|d| d.rel_path.as_str()).collect();
+    let removed: Vec<&str> = existing
+        .keys()
+        .map(String::as_str)
+        .filter(|p| !live.contains(p))
+        .collect();
+    let mut lost_child: BTreeSet<&str> = BTreeSet::new();
+    for path in &removed {
+        let mut ancestor = parent_of(path);
+        while !ancestor.is_empty() && !live.contains(ancestor) {
+            ancestor = parent_of(ancestor);
+        }
+        lost_child.insert(ancestor);
+    }
+
     for dir in &dirs {
         let abs = root.join(&dir.rel_path);
         let contents = read_dir_contents(&abs, &dir.files);
@@ -55,10 +97,11 @@ pub fn run(
 
         // A parent embeds its children's summaries, so a regenerated child makes
         // its ancestors stale even when their own files are untouched.
-        let child_changed = dir
-            .subdirs
-            .iter()
-            .any(|name| regenerated.contains(&child_path(name)));
+        let child_changed = lost_child.contains(dir.rel_path.as_str())
+            || dir
+                .subdirs
+                .iter()
+                .any(|name| regenerated.contains(&child_path(name)));
 
         // Content-hash short-circuit: an unchanged directory with unchanged
         // children keeps its map and costs nothing. This is what makes
@@ -87,11 +130,7 @@ pub fn run(
             })
             .collect();
 
-        let custom_id = if dir.rel_path.is_empty() {
-            "root".to_string()
-        } else {
-            dir.rel_path.replace('/', "__")
-        };
+        let custom_id = custom_id_for(&dir.rel_path);
 
         let request = request_for(
             &custom_id,
@@ -102,11 +141,21 @@ pub fn run(
         );
         let responses = llm.describe(vec![request])?;
 
-        let Some(response) = responses.into_iter().find(|r| r.custom_id == custom_id) else {
+        let Some(mut response) = responses.into_iter().find(|r| r.custom_id == custom_id) else {
             // Fail closed: no usable response means no map for this directory.
             stats.dropped += 1;
             continue;
         };
+        // Like symbols, subdirectories are only written out if they exist.
+        for (name, _) in &mut response.subdir_notes {
+            *name = name
+                .trim_start_matches("./")
+                .trim_end_matches('/')
+                .to_string();
+        }
+        response
+            .subdir_notes
+            .retain(|(name, _)| dir.subdirs.contains(name));
 
         let map = assemble(&dir.rel_path, derived_from, &symbols, &contents, &response);
 
@@ -117,6 +166,21 @@ pub fn run(
         finished.insert(dir.rel_path.clone(), map);
         regenerated.insert(dir.rel_path.clone());
         stats.generated += 1;
+    }
+
+    // Delete maps of removed directories last, and only if every directory got
+    // its map: until then they are what marks an ancestor as stale next time.
+    // The paths come from map files, so refuse any that could leave `out_dir`.
+    // An empty walk is more likely a wrong root than a repository with no code.
+    if stats.dropped == 0 && !dirs.is_empty() {
+        for path in removed {
+            let inside = Path::new(path)
+                .components()
+                .all(|c| matches!(c, Component::Normal(_)));
+            if inside && !path.is_empty() {
+                let _ = fs::remove_file(out_dir.join(path).join("_map.md"));
+            }
+        }
     }
 
     Ok((finished, stats))
@@ -236,7 +300,10 @@ mod tests {
         let (first, _) = run(fixture(), tmp.path(), "abc123", &EchoLlm, &BTreeMap::new()).unwrap();
         let (_, stats) = run(fixture(), tmp.path(), "abc123", &EchoLlm, &first).unwrap();
 
-        assert_eq!(stats.generated, 0, "nothing changed, so nothing regenerates");
+        assert_eq!(
+            stats.generated, 0,
+            "nothing changed, so nothing regenerates"
+        );
         assert_eq!(stats.skipped_unchanged, first.len());
     }
 
@@ -246,8 +313,14 @@ mod tests {
         copy_fixture(repo.path());
 
         let out_a = tempfile::tempdir().unwrap();
-        let (before, _) =
-            run(repo.path(), out_a.path(), "sha1", &EchoLlm, &BTreeMap::new()).unwrap();
+        let (before, _) = run(
+            repo.path(),
+            out_a.path(),
+            "sha1",
+            &EchoLlm,
+            &BTreeMap::new(),
+        )
+        .unwrap();
 
         // Change one file in one directory.
         std::fs::write(
@@ -263,8 +336,14 @@ mod tests {
 
         // Full: no prior maps at all.
         let out_full = tempfile::tempdir().unwrap();
-        let (full, _) =
-            run(repo.path(), out_full.path(), "sha2", &EchoLlm, &BTreeMap::new()).unwrap();
+        let (full, _) = run(
+            repo.path(),
+            out_full.path(),
+            "sha2",
+            &EchoLlm,
+            &BTreeMap::new(),
+        )
+        .unwrap();
 
         assert_eq!(
             incremental["src/settlement"], full["src/settlement"],

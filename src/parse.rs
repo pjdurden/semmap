@@ -33,7 +33,7 @@ const PYTHON_QUERY: &str = r#"
 const GO_QUERY: &str = r#"
 (function_declaration name: (identifier) @name) @fn
 (method_declaration name: (field_identifier) @name) @fn
-(type_declaration (type_spec name: (type_identifier) @name)) @struct
+(type_declaration (type_spec name: (type_identifier) @name) @struct)
 "#;
 
 const TS_QUERY: &str = r#"

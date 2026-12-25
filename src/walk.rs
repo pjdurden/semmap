@@ -42,6 +42,12 @@ pub fn walk(root: &Path) -> Result<Vec<SourceDir>> {
         .hidden(false)
         .git_ignore(true)
         .add_custom_ignore_filename(".semmapignore")
+        // Prune here rather than filter later: a dependency tree is slow to
+        // walk, and an unreadable directory inside one would fail the run. The
+        // root (depth 0) is mapped whatever it is called.
+        .filter_entry(|e| {
+            e.depth() == 0 || !e.file_name().to_str().is_some_and(is_ignored_component)
+        })
         .build();
 
     for entry in walker {
@@ -55,9 +61,6 @@ pub fn walk(root: &Path) -> Result<Vec<SourceDir>> {
             .to_string_lossy()
             .replace('\\', "/");
 
-        if rel.split('/').any(is_ignored_component) {
-            continue;
-        }
         let (dir, name) = match rel.rsplit_once('/') {
             Some((d, n)) => (d.to_string(), n.to_string()),
             None => (String::new(), rel.clone()),
@@ -167,7 +170,10 @@ mod tests {
     #[test]
     fn records_files_and_subdirs() {
         let dirs = walk(fixture()).unwrap();
-        let settlement = dirs.iter().find(|d| d.rel_path == "src/settlement").unwrap();
+        let settlement = dirs
+            .iter()
+            .find(|d| d.rel_path == "src/settlement")
+            .unwrap();
         assert_eq!(settlement.files, vec!["batcher.rs", "builder.rs"]);
         assert!(settlement.subdirs.is_empty());
 

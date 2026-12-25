@@ -69,7 +69,10 @@ pub fn render(map: &DirMap) -> String {
     }
 
     if !map.look_here_for.is_empty() {
-        out.push_str(&format!("Look here for: {}\n", map.look_here_for.join(", ")));
+        out.push_str(&format!(
+            "Look here for: {}\n",
+            map.look_here_for.join(", ")
+        ));
     }
 
     if !map.subdirs.is_empty() {
@@ -131,19 +134,19 @@ pub fn parse(text: &str) -> Result<DirMap> {
 
     for line in text.lines() {
         // Indented lines belong to the section opened by the last unindented header.
-        if line.starts_with("  ") {
-            let body = line.trim();
+        if let Some(body) = line.strip_prefix("  ") {
             match section {
                 Some("key_symbols") => {
-                    let (anchor_part, desc) = body
-                        .split_once(")  ")
-                        .ok_or_else(|| anyhow!("key symbol line missing ')  ' separator: {body}"))?;
+                    let (anchor_part, desc) = body.split_once(")  ").ok_or_else(|| {
+                        anyhow!("key symbol line missing ')  ' separator: {body}")
+                    })?;
                     let anchor = parse_anchor(&format!("{anchor_part})"))?;
                     map.key_symbols.push((anchor, desc.trim().to_string()));
                 }
                 Some("hashes") => {
                     let (file, hash) = body
-                        .split_once(' ')
+                        // The file name may contain spaces; the hash cannot.
+                        .rsplit_once(' ')
                         .ok_or_else(|| anyhow!("hash line missing space: {body}"))?;
                     map.hashes.insert(file.to_string(), hash.trim().to_string());
                 }
@@ -152,10 +155,13 @@ pub fn parse(text: &str) -> Result<DirMap> {
             continue;
         }
 
-        let line = line.trim_end();
-        if line.is_empty() {
+        if line.trim().is_empty() {
             continue;
         }
+        // The value after a label may be empty: the root map's path is, so its
+        // header is `# `, or just `#` once an editor strips trailing spaces.
+        let padded = format!("{} ", line.trim_end());
+        let line = padded.as_str();
 
         if let Some(path) = line.strip_prefix("# ") {
             map.path = path.trim().to_string();
@@ -170,15 +176,19 @@ pub fn parse(text: &str) -> Result<DirMap> {
         } else if let Some(entry) = line.strip_prefix("Entry: ") {
             map.entry = Some(parse_anchor(entry.trim())?);
             section = None;
-        } else if line == "Key symbols:" {
+        } else if line == "Key symbols: " {
             section = Some("key_symbols");
-        } else if line == "Hashes:" {
+        } else if line == "Hashes: " {
             section = Some("hashes");
         } else if let Some(deps) = line.strip_prefix("Depends on: ") {
             map.depends_on = split_labeled_list(deps);
             section = None;
         } else if let Some(look) = line.strip_prefix("Look here for: ") {
-            map.look_here_for = look.split(',').map(|s| s.trim().to_string()).collect();
+            map.look_here_for = look
+                .split(',')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect();
             section = None;
         } else if let Some(subs) = line.strip_prefix("Subdirs: ") {
             map.subdirs = split_labeled_list(subs)

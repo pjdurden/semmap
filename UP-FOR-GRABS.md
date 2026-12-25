@@ -44,6 +44,7 @@ Plan: `docs/superpowers/plans/`.
 
 ## Where to start
 
-`cargo test`, then run the offline demo test to see the pipeline end to end.
+`cargo test`, then `cargo run --example offline_demo` to see the pipeline end to
+end without an API key. It writes to `/tmp/semmap-offline-demo`.
 Run the eval next. If maps don't cut tokens-to-answer meaningfully, stop
 there.

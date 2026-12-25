@@ -15,6 +15,13 @@ fn resolve(name: &str, symbols: &[Symbol]) -> Option<Anchor> {
     })
 }
 
+/// Map files hold one field per line, so model text has to fit on one. A line
+/// break would make the map unreadable to the next run, or let text pose as
+/// another field.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
 pub fn assemble(
     dir_path: &str,
     derived_from: &str,
@@ -30,23 +37,23 @@ pub fn assemble(
     let key_symbols = response
         .key_symbols
         .iter()
-        .filter_map(|(name, desc)| resolve(name, symbols).map(|a| (a, desc.clone())))
+        .filter_map(|(name, desc)| resolve(name, symbols).map(|a| (a, one_line(desc))))
         .collect();
 
     let subdirs = response
         .subdir_notes
         .iter()
-        .map(|(name, note)| (name.clone(), note.clone()))
+        .map(|(name, note)| (one_line(name), one_line(note)))
         .collect();
 
     DirMap {
         path: dir_path.to_string(),
         derived_from: derived_from.to_string(),
-        what: response.what.clone(),
+        what: one_line(&response.what),
         entry,
         key_symbols,
         depends_on: Vec::new(),
-        look_here_for: response.look_here_for.clone(),
+        look_here_for: response.look_here_for.iter().map(|s| one_line(s)).collect(),
         subdirs,
         hashes: hash_dir(file_contents),
     }
