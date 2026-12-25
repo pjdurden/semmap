@@ -1,9 +1,10 @@
 use super::{DescribeRequest, DescribeResponse, Llm};
 use crate::llm::schema::output_schema;
-use anyhow::{anyhow, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
-const API_BASE: &str = "https://api.anthropic.com";
+pub const API_BASE: &str = "https://api.anthropic.com";
 const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 pub struct HttpLlm {
@@ -11,6 +12,10 @@ pub struct HttpLlm {
     pub model: String,
     pub effort: Option<String>,
     pub use_batch: bool,
+    /// Where to send requests, normally `API_BASE`.
+    pub api_base: String,
+    /// How long to wait between checks on a running batch.
+    pub poll_interval: std::time::Duration,
 }
 
 pub fn build_prompt(req: &DescribeRequest) -> String {
@@ -135,7 +140,60 @@ pub fn parse_model_json(custom_id: &str, text: &str) -> Result<DescribeResponse>
     })
 }
 
+/// Read a Messages API reply. A refusal, or a reply cut off before any text,
+/// has no text block; that is a failure of this one request.
+fn parse_message(custom_id: &str, message: &Value) -> Result<DescribeResponse> {
+    // With output_config.format set, the first text block is the JSON payload.
+    let text = message["content"]
+        .as_array()
+        .and_then(|blocks| blocks.iter().find(|b| b["type"] == "text"))
+        .and_then(|b| b["text"].as_str())
+        .ok_or_else(|| {
+            let reason = message["stop_reason"].as_str().unwrap_or("unknown");
+            anyhow!("the reply has no text (stop reason: {reason})")
+        })?;
+    parse_model_json(custom_id, text)
+}
+
+fn warn_failed(req: &DescribeRequest, error: &anyhow::Error) {
+    let dir = match req.dir_path.as_str() {
+        "" => "the repository root",
+        dir => dir,
+    };
+    eprintln!("warn: no description for {dir}: {error:#}");
+}
+
+/// Consecutive failed requests to put up with while waiting for a batch.
+const BATCH_RETRIES: usize = 5;
+
 impl HttpLlm {
+    /// GET from a submitted batch. The batch is already paid for, so a network
+    /// error or an overloaded server is retried rather than losing it.
+    fn get_batch(&self, client: &reqwest::blocking::Client, path: &str) -> Result<String> {
+        let mut failures = 0;
+        loop {
+            let result = client
+                .get(format!("{}/v1/messages/batches/{path}", self.api_base))
+                .headers(self.headers())
+                .send()
+                .and_then(|r| r.error_for_status())
+                .and_then(|r| r.text());
+            let error = match result {
+                Ok(text) => return Ok(text),
+                Err(e) => e,
+            };
+            failures += 1;
+            let permanent = error
+                .status()
+                .is_some_and(|s| s.is_client_error() && s.as_u16() != 429);
+            if permanent || failures > BATCH_RETRIES {
+                return Err(error).with_context(|| format!("could not read batch {path}"));
+            }
+            eprintln!("warn: {error}, trying again");
+            std::thread::sleep(self.poll_interval);
+        }
+    }
+
     fn client(&self) -> Result<reqwest::blocking::Client> {
         Ok(reqwest::blocking::Client::builder()
             .timeout(std::time::Duration::from_secs(600))
@@ -155,28 +213,20 @@ impl HttpLlm {
         let mut out = Vec::new();
 
         for req in reqs {
-            let body =
-                build_message_body(&self.model, self.effort.as_deref(), &build_prompt(&req));
+            let body = build_message_body(&self.model, self.effort.as_deref(), &build_prompt(&req));
             let resp: Value = client
-                .post(format!("{API_BASE}/v1/messages"))
+                .post(format!("{}/v1/messages", self.api_base))
                 .headers(self.headers())
                 .json(&body)
                 .send()?
                 .error_for_status()?
                 .json()?;
 
-            // With output_config.format set, the first text block is the JSON payload.
-            let text = resp["content"]
-                .as_array()
-                .and_then(|blocks| blocks.iter().find(|b| b["type"] == "text"))
-                .and_then(|b| b["text"].as_str())
-                .ok_or_else(|| anyhow!("no text block in response for {}", req.custom_id))?;
-
-            // Fail closed: a directory whose output we cannot parse is skipped,
+            // Fail closed: a directory whose output we cannot use is skipped,
             // leaving its previous map in place, rather than emitting a guess.
-            match parse_model_json(&req.custom_id, text) {
+            match parse_message(&req.custom_id, &resp) {
                 Ok(parsed) => out.push(parsed),
-                Err(e) => eprintln!("warn: dropping {}: {e:#}", req.custom_id),
+                Err(e) => warn_failed(&req, &e),
             }
         }
         Ok(out)
@@ -187,7 +237,7 @@ impl HttpLlm {
         let body = build_batch_body(&self.model, self.effort.as_deref(), &reqs);
 
         let created: Value = client
-            .post(format!("{API_BASE}/v1/messages/batches"))
+            .post(format!("{}/v1/messages/batches", self.api_base))
             .headers(self.headers())
             .json(&body)
             .send()?
@@ -201,47 +251,42 @@ impl HttpLlm {
         eprintln!("batch {batch_id} submitted ({} requests)", reqs.len());
 
         loop {
-            let status: Value = client
-                .get(format!("{API_BASE}/v1/messages/batches/{batch_id}"))
-                .headers(self.headers())
-                .send()?
-                .error_for_status()?
-                .json()?;
-
+            let status: Value = serde_json::from_str(&self.get_batch(&client, &batch_id)?)?;
             if status["processing_status"] == "ended" {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_secs(30));
+            std::thread::sleep(self.poll_interval);
+        }
+        let results_text = self.get_batch(&client, &format!("{batch_id}/results"))?;
+
+        // Results are JSONL and arrive in arbitrary order — key by custom_id.
+        let mut results: BTreeMap<String, Value> = BTreeMap::new();
+        for line in results_text.lines().filter(|l| !l.trim().is_empty()) {
+            match serde_json::from_str::<Value>(line) {
+                Ok(mut v) => {
+                    let id = v["custom_id"].as_str().unwrap_or("").to_string();
+                    results.insert(id, v["result"].take());
+                }
+                Err(e) => eprintln!("warn: unreadable line in batch {batch_id}: {e}"),
+            }
         }
 
-        let results_text = client
-            .get(format!("{API_BASE}/v1/messages/batches/{batch_id}/results"))
-            .headers(self.headers())
-            .send()?
-            .error_for_status()?
-            .text()?;
-
         let mut out = Vec::new();
-        // Results are JSONL and arrive in arbitrary order — key by custom_id.
-        for line in results_text.lines().filter(|l| !l.trim().is_empty()) {
-            let v: Value = serde_json::from_str(line)?;
-            let custom_id = v["custom_id"].as_str().unwrap_or("").to_string();
-
-            if v["result"]["type"] != "succeeded" {
-                eprintln!("warn: batch entry {custom_id} did not succeed, skipping");
-                continue;
-            }
-            let Some(text) = v["result"]["message"]["content"]
-                .as_array()
-                .and_then(|blocks| blocks.iter().find(|b| b["type"] == "text"))
-                .and_then(|b| b["text"].as_str())
-            else {
-                eprintln!("warn: batch entry {custom_id} had no text block, skipping");
-                continue;
+        for req in &reqs {
+            let parsed = match results.get(&req.custom_id) {
+                None => Err(anyhow!("the batch returned no result for it")),
+                Some(result) if result["type"] == "succeeded" => {
+                    parse_message(&req.custom_id, &result["message"])
+                }
+                Some(result) => {
+                    let kind = result["type"].as_str().unwrap_or("unknown");
+                    let detail = result["error"]["error"]["message"].as_str().unwrap_or("");
+                    Err(anyhow!("batch entry {kind} {detail}"))
+                }
             };
-            match parse_model_json(&custom_id, text) {
+            match parsed {
                 Ok(parsed) => out.push(parsed),
-                Err(e) => eprintln!("warn: dropping {custom_id}: {e:#}"),
+                Err(e) => warn_failed(req, &e),
             }
         }
         Ok(out)
@@ -257,6 +302,15 @@ impl Llm for HttpLlm {
             self.describe_batched(reqs)
         } else {
             self.describe_one_by_one(reqs)
+        }
+    }
+
+    fn max_requests(&self) -> usize {
+        // Well inside the API's limits of 100,000 requests and 256 MB per batch.
+        if self.use_batch {
+            1000
+        } else {
+            1
         }
     }
 }
@@ -297,7 +351,10 @@ mod tests {
             body["output_config"].get("effort").is_none(),
             "effort errors on haiku-4-5: {body}"
         );
-        assert_eq!(body["output_config"]["format"]["type"], json!("json_schema"));
+        assert_eq!(
+            body["output_config"]["format"]["type"],
+            json!("json_schema")
+        );
     }
 
     #[test]

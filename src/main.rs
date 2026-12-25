@@ -1,10 +1,11 @@
 use anyhow::{Context, Result};
 use clap::Parser;
-use semmap::llm::http::HttpLlm;
+use semmap::llm::http::{HttpLlm, API_BASE};
 use semmap::map::parse as parse_map;
 use semmap::orchestrate::run;
 use std::collections::BTreeMap;
 use std::path::PathBuf;
+use std::process::ExitCode;
 
 #[derive(Parser)]
 #[command(
@@ -35,6 +36,10 @@ struct Args {
     /// Use the Batch API (50% cheaper, minutes of latency instead of seconds)
     #[arg(long)]
     batch: bool,
+
+    /// Send API requests, including the key, to this address instead
+    #[arg(long, default_value = API_BASE)]
+    api_base: String,
 }
 
 /// Load any maps already present in the output tree so unchanged directories
@@ -59,7 +64,7 @@ fn load_existing(out: &PathBuf) -> BTreeMap<String, semmap::map::DirMap> {
     found
 }
 
-fn main() -> Result<()> {
+fn main() -> Result<ExitCode> {
     let args = Args::parse();
     let api_key = std::env::var("ANTHROPIC_API_KEY").context("ANTHROPIC_API_KEY is not set")?;
 
@@ -68,25 +73,33 @@ fn main() -> Result<()> {
         model: args.model.clone(),
         effort: args.effort.clone(),
         use_batch: args.batch,
+        api_base: args.api_base.trim_end_matches('/').to_string(),
+        poll_interval: std::time::Duration::from_secs(30),
     };
 
     let existing = load_existing(&args.out);
     let (maps, stats) = run(&args.root, &args.out, &args.derived_from, &llm, &existing)?;
 
     println!(
-        "{} generated, {} unchanged, {} dropped, {} maps total",
+        "{} generated, {} unchanged, {} failed, {} maps total",
         stats.generated,
         stats.skipped_unchanged,
-        stats.dropped,
+        stats.failed.len(),
         maps.len()
     );
-    if stats.dropped > 0 {
-        eprintln!(
-            "warning: {} directories have no map this run",
-            stats.dropped
-        );
+    if stats.failed.is_empty() {
+        return Ok(ExitCode::SUCCESS);
     }
-    Ok(())
+    // Every other map is written. Running again retries these, and refreshes
+    // the parents that describe them.
+    eprintln!(
+        "error: {} directories have no new map this run:",
+        stats.failed.len()
+    );
+    for dir in &stats.failed {
+        eprintln!("  {}", if dir.is_empty() { "." } else { dir.as_str() });
+    }
+    Ok(ExitCode::FAILURE)
 }
 
 #[cfg(test)]

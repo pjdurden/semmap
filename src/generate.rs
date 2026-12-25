@@ -56,6 +56,7 @@ pub fn assemble(
         look_here_for: response.look_here_for.iter().map(|s| one_line(s)).collect(),
         subdirs,
         hashes: hash_dir(file_contents),
+        subdir_hashes: BTreeMap::new(),
     }
 }
 

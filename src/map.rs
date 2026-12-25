@@ -19,6 +19,9 @@ pub struct DirMap {
     pub look_here_for: Vec<String>,
     pub subdirs: Vec<(String, String)>,
     pub hashes: BTreeMap<String, String>,
+    /// Digest of each subdirectory's map as it was when this one was written.
+    /// This map describes them, so it is stale once any of them differs.
+    pub subdir_hashes: BTreeMap<String, String>,
 }
 
 fn render_anchor(a: &Anchor) -> String {
@@ -88,6 +91,12 @@ pub fn render(map: &DirMap) -> String {
     for (file, hash) in &map.hashes {
         out.push_str(&format!("  {file} {hash}\n"));
     }
+    if !map.subdir_hashes.is_empty() {
+        out.push_str("Subdir hashes:\n");
+        for (dir, hash) in &map.subdir_hashes {
+            out.push_str(&format!("  {dir} {hash}\n"));
+        }
+    }
 
     out
 }
@@ -143,12 +152,17 @@ pub fn parse(text: &str) -> Result<DirMap> {
                     let anchor = parse_anchor(&format!("{anchor_part})"))?;
                     map.key_symbols.push((anchor, desc.trim().to_string()));
                 }
-                Some("hashes") => {
+                Some(which @ ("hashes" | "subdir_hashes")) => {
                     let (file, hash) = body
                         // The file name may contain spaces; the hash cannot.
                         .rsplit_once(' ')
                         .ok_or_else(|| anyhow!("hash line missing space: {body}"))?;
-                    map.hashes.insert(file.to_string(), hash.trim().to_string());
+                    let into = if which == "hashes" {
+                        &mut map.hashes
+                    } else {
+                        &mut map.subdir_hashes
+                    };
+                    into.insert(file.to_string(), hash.trim().to_string());
                 }
                 _ => return Err(anyhow!("indented line outside a section: {body}")),
             }
@@ -180,6 +194,8 @@ pub fn parse(text: &str) -> Result<DirMap> {
             section = Some("key_symbols");
         } else if line == "Hashes: " {
             section = Some("hashes");
+        } else if line == "Subdir hashes: " {
+            section = Some("subdir_hashes");
         } else if let Some(deps) = line.strip_prefix("Depends on: ") {
             map.depends_on = split_labeled_list(deps);
             section = None;
@@ -246,6 +262,7 @@ mod tests {
             look_here_for: vec!["batch sizing".to_string(), "gas ceilings".to_string()],
             subdirs: vec![("adapters".to_string(), "per-chain RPC quirks".to_string())],
             hashes,
+            subdir_hashes: BTreeMap::from([("adapters".to_string(), "cccc3333".to_string())]),
         }
     }
 

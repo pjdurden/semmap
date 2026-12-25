@@ -84,6 +84,7 @@ mod tests {
             look_here_for: vec![],
             subdirs: vec![],
             hashes: BTreeMap::new(),
+            subdir_hashes: BTreeMap::new(),
         }
     }
 

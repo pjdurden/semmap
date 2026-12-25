@@ -28,6 +28,11 @@ anchors validated against the real code.
 - Anchor validation and content-hash staleness detection.
 - An LLM trait with an HTTP transport, and bottom-up orchestration that skips
   unchanged directories by hash, plus the `mapgen` CLI.
+  A directory the model gives no usable answer for fails on its own: the other
+  maps are written, the failures are listed, and the exit code is 1. A rerun
+  asks again about those directories and any parents that describe them.
+  `--batch` sends one batch per directory depth. Both modes are tested against
+  a fake API on localhost, not yet against the real one.
 - An eval harness (`evals/questions.json`) that measures tokens-to-correct-answer
   with and without maps, and an offline demo that runs without an API key.
 

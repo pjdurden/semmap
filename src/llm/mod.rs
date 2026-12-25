@@ -27,5 +27,13 @@ pub struct DescribeResponse {
 }
 
 pub trait Llm {
+    /// Describe each directory. One that fails on its own is left out of the
+    /// result; an error means that no further request can be expected to work.
     fn describe(&self, reqs: Vec<DescribeRequest>) -> Result<Vec<DescribeResponse>>;
+
+    /// How many requests to hand over at once. Maps are written after each call,
+    /// so anything answered one by one should stay at 1.
+    fn max_requests(&self) -> usize {
+        1
+    }
 }

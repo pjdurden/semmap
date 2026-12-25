@@ -80,8 +80,10 @@ fn main() -> Result<()> {
 
     println!("=== run stats ===");
     println!(
-        "{} generated, {} unchanged, {} dropped\n",
-        stats.generated, stats.skipped_unchanged, stats.dropped
+        "{} generated, {} unchanged, {} failed\n",
+        stats.generated,
+        stats.skipped_unchanged,
+        stats.failed.len()
     );
 
     println!("=== generated tree ===");

@@ -1,9 +1,9 @@
 use crate::generate::{assemble, request_for};
-use crate::hash::{freshness, hash_content, hash_dir, Freshness};
-use crate::llm::Llm;
+use crate::hash::{freshness, hash_content, hash_dir, hash_map, Freshness};
+use crate::llm::{DescribeRequest, DescribeResponse, Llm};
 use crate::map::{render, DirMap};
-use crate::parse::extract;
-use crate::walk::walk;
+use crate::parse::{extract, Symbol};
+use crate::walk::{walk, SourceDir};
 use anyhow::Result;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -13,7 +13,8 @@ use std::path::{Component, Path};
 pub struct RunStats {
     pub generated: usize,
     pub skipped_unchanged: usize,
-    pub dropped: usize,
+    /// Directories that got no usable description, so no new map, in this run.
+    pub failed: Vec<String>,
 }
 
 fn read_dir_contents(dir: &Path, files: &[String]) -> BTreeMap<String, String> {
@@ -47,8 +48,29 @@ fn custom_id_for(rel_path: &str) -> String {
     format!("{clean}_{}", hash_content(rel_path))
 }
 
-fn parent_of(rel_path: &str) -> &str {
-    rel_path.rsplit_once('/').map_or("", |(parent, _)| parent)
+fn child_path(parent: &str, name: &str) -> String {
+    if parent.is_empty() {
+        name.to_string()
+    } else {
+        format!("{parent}/{name}")
+    }
+}
+
+fn depth(rel_path: &str) -> usize {
+    if rel_path.is_empty() {
+        0
+    } else {
+        rel_path.matches('/').count() + 1
+    }
+}
+
+/// A directory waiting for its description.
+struct Pending<'a> {
+    dir: &'a SourceDir,
+    request: DescribeRequest,
+    symbols: Vec<Symbol>,
+    hashes: BTreeMap<String, String>,
+    subdir_hashes: BTreeMap<String, String>,
 }
 
 pub fn run(
@@ -59,121 +81,128 @@ pub fn run(
     existing: &BTreeMap<String, DirMap>,
 ) -> Result<(BTreeMap<String, DirMap>, RunStats)> {
     // walk() returns deepest-first, so a directory's children are always
-    // finished before the directory itself is described.
+    // finished before the directory itself is described. Directories at the same
+    // depth do not depend on each other and can be described together.
     let dirs = walk(root)?;
     let mut finished: BTreeMap<String, DirMap> = BTreeMap::new();
-    let mut regenerated: BTreeSet<String> = BTreeSet::new();
     let mut stats = RunStats::default();
 
-    // Directories that were mapped before and have since gone. Their parents
-    // still describe them, so the nearest surviving ancestor is stale.
-    let live: BTreeSet<&str> = dirs.iter().map(|d| d.rel_path.as_str()).collect();
-    let removed: Vec<&str> = existing
-        .keys()
-        .map(String::as_str)
-        .filter(|p| !live.contains(p))
-        .collect();
-    let mut lost_child: BTreeSet<&str> = BTreeSet::new();
-    for path in &removed {
-        let mut ancestor = parent_of(path);
-        while !ancestor.is_empty() && !live.contains(ancestor) {
-            ancestor = parent_of(ancestor);
-        }
-        lost_child.insert(ancestor);
-    }
+    for level in dirs.chunk_by(|a, b| depth(&a.rel_path) == depth(&b.rel_path)) {
+        let mut stale: Vec<Pending> = Vec::new();
 
-    for dir in &dirs {
-        let abs = root.join(&dir.rel_path);
-        let contents = read_dir_contents(&abs, &dir.files);
-        let current_hashes = hash_dir(&contents);
+        for dir in level {
+            let contents = read_dir_contents(&root.join(&dir.rel_path), &dir.files);
+            let hashes = hash_dir(&contents);
 
-        let child_path = |name: &str| {
-            if dir.rel_path.is_empty() {
-                name.to_string()
-            } else {
-                format!("{}/{}", dir.rel_path, name)
-            }
-        };
-
-        // A parent embeds its children's summaries, so a regenerated child makes
-        // its ancestors stale even when their own files are untouched.
-        let child_changed = lost_child.contains(dir.rel_path.as_str())
-            || dir
+            // Parents summarize children's maps, never children's source. A
+            // child that failed this run is still described by its old map.
+            let children: Vec<(&String, &DirMap)> = dir
                 .subdirs
                 .iter()
-                .any(|name| regenerated.contains(&child_path(name)));
+                .filter_map(|name| {
+                    let path = child_path(&dir.rel_path, name);
+                    let map = finished.get(&path).or_else(|| existing.get(&path))?;
+                    Some((name, map))
+                })
+                .collect();
+            let subdir_hashes: BTreeMap<String, String> = children
+                .iter()
+                .map(|(name, map)| (name.to_string(), hash_map(map)))
+                .collect();
 
-        // Content-hash short-circuit: an unchanged directory with unchanged
-        // children keeps its map and costs nothing. This is what makes
-        // incremental runs nearly free.
-        if let Some(prev) = existing.get(&dir.rel_path) {
-            if !child_changed && freshness(prev, &current_hashes) == Freshness::Fresh {
-                finished.insert(dir.rel_path.clone(), prev.clone());
-                stats.skipped_unchanged += 1;
-                continue;
+            // Content-hash short-circuit: an unchanged directory with unchanged
+            // children keeps its map and costs nothing. This is what makes
+            // incremental runs nearly free. Everything it needs is in the map
+            // file, so it also holds after a run that failed or was cut short.
+            if let Some(prev) = existing.get(&dir.rel_path) {
+                if freshness(prev, &hashes) == Freshness::Fresh
+                    && prev.subdir_hashes == subdir_hashes
+                {
+                    finished.insert(dir.rel_path.clone(), prev.clone());
+                    stats.skipped_unchanged += 1;
+                    continue;
+                }
+            }
+
+            let mut symbols = Vec::new();
+            for (name, text) in &contents {
+                symbols.extend(extract(name, text));
+            }
+            let child_summaries: Vec<(String, String)> = children
+                .iter()
+                .map(|(name, map)| (name.to_string(), map.what.clone()))
+                .collect();
+            let request = request_for(
+                &custom_id_for(&dir.rel_path),
+                &dir.rel_path,
+                &symbols,
+                &dir.files,
+                &child_summaries,
+            );
+            stale.push(Pending {
+                dir,
+                request,
+                symbols,
+                hashes,
+                subdir_hashes,
+            });
+        }
+
+        for group in stale.chunks(llm.max_requests().max(1)) {
+            let requests = group.iter().map(|p| p.request.clone()).collect();
+            let mut responses: BTreeMap<String, DescribeResponse> = llm
+                .describe(requests)?
+                .into_iter()
+                .map(|r| (r.custom_id.clone(), r))
+                .collect();
+
+            for pending in group {
+                let rel_path = &pending.dir.rel_path;
+                let Some(mut response) = responses.remove(&pending.request.custom_id) else {
+                    // Fail closed: no usable response means no new map for this
+                    // directory. An earlier one stays, and stays stale.
+                    stats.failed.push(rel_path.clone());
+                    continue;
+                };
+                // Like symbols, subdirectories are only written out if they exist.
+                for (name, _) in &mut response.subdir_notes {
+                    *name = name
+                        .trim_start_matches("./")
+                        .trim_end_matches('/')
+                        .to_string();
+                }
+                response
+                    .subdir_notes
+                    .retain(|(name, _)| pending.dir.subdirs.contains(name));
+
+                let map = DirMap {
+                    hashes: pending.hashes.clone(),
+                    subdir_hashes: pending.subdir_hashes.clone(),
+                    ..assemble(
+                        rel_path,
+                        derived_from,
+                        &pending.symbols,
+                        &BTreeMap::new(),
+                        &response,
+                    )
+                };
+
+                let dest = out_dir.join(rel_path);
+                fs::create_dir_all(&dest)?;
+                fs::write(dest.join("_map.md"), render(&map))?;
+
+                finished.insert(rel_path.clone(), map);
+                stats.generated += 1;
             }
         }
-
-        let mut symbols = Vec::new();
-        for (name, text) in &contents {
-            symbols.extend(extract(name, text));
-        }
-
-        // Parents summarize children's maps, never children's source.
-        let child_summaries: Vec<(String, String)> = dir
-            .subdirs
-            .iter()
-            .filter_map(|name| {
-                finished
-                    .get(&child_path(name))
-                    .map(|m| (name.clone(), m.what.clone()))
-            })
-            .collect();
-
-        let custom_id = custom_id_for(&dir.rel_path);
-
-        let request = request_for(
-            &custom_id,
-            &dir.rel_path,
-            &symbols,
-            &dir.files,
-            &child_summaries,
-        );
-        let responses = llm.describe(vec![request])?;
-
-        let Some(mut response) = responses.into_iter().find(|r| r.custom_id == custom_id) else {
-            // Fail closed: no usable response means no map for this directory.
-            stats.dropped += 1;
-            continue;
-        };
-        // Like symbols, subdirectories are only written out if they exist.
-        for (name, _) in &mut response.subdir_notes {
-            *name = name
-                .trim_start_matches("./")
-                .trim_end_matches('/')
-                .to_string();
-        }
-        response
-            .subdir_notes
-            .retain(|(name, _)| dir.subdirs.contains(name));
-
-        let map = assemble(&dir.rel_path, derived_from, &symbols, &contents, &response);
-
-        let dest = out_dir.join(&dir.rel_path);
-        fs::create_dir_all(&dest)?;
-        fs::write(dest.join("_map.md"), render(&map))?;
-
-        finished.insert(dir.rel_path.clone(), map);
-        regenerated.insert(dir.rel_path.clone());
-        stats.generated += 1;
     }
 
-    // Delete maps of removed directories last, and only if every directory got
-    // its map: until then they are what marks an ancestor as stale next time.
-    // The paths come from map files, so refuse any that could leave `out_dir`.
-    // An empty walk is more likely a wrong root than a repository with no code.
-    if stats.dropped == 0 && !dirs.is_empty() {
-        for path in removed {
+    // Delete the maps of directories that are gone. The paths come from map
+    // files, so refuse any that could leave `out_dir`. An empty walk is more
+    // likely a wrong root than a repository with no code.
+    if !dirs.is_empty() {
+        let live: BTreeSet<&str> = dirs.iter().map(|d| d.rel_path.as_str()).collect();
+        for path in existing.keys().filter(|p| !live.contains(p.as_str())) {
             let inside = Path::new(path)
                 .components()
                 .all(|c| matches!(c, Component::Normal(_)));
@@ -190,7 +219,6 @@ pub fn run(
 mod tests {
     use super::*;
     use crate::llm::fake::FakeLlm;
-    use crate::llm::DescribeResponse;
     use std::collections::HashMap;
 
     fn fixture() -> &'static Path {
@@ -417,7 +445,7 @@ mod tests {
         let (maps, stats) = run(fixture(), tmp.path(), "abc123", &empty, &BTreeMap::new()).unwrap();
 
         assert!(maps.is_empty(), "no responses means no maps");
-        assert!(stats.dropped > 0);
+        assert!(!stats.failed.is_empty());
         assert_eq!(stats.generated, 0);
     }
 }

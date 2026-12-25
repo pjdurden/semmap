@@ -22,6 +22,16 @@ pub fn hash_dir(files: &BTreeMap<String, String>) -> BTreeMap<String, String> {
         .collect()
 }
 
+/// Identifies what a parent map depends on in a child's map: its summary, and
+/// the code that summary describes.
+pub fn hash_map(map: &DirMap) -> String {
+    let mut text = map.what.clone();
+    for (name, hash) in map.hashes.iter().chain(&map.subdir_hashes) {
+        text.push_str(&format!("\n{name} {hash}"));
+    }
+    hash_content(&text)
+}
+
 pub fn freshness(map: &DirMap, current: &BTreeMap<String, String>) -> Freshness {
     let mut changed = Vec::new();
 
